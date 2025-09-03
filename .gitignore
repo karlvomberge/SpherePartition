@@ -1,0 +1,44 @@
+# Build directories
+build/
+CMakeFiles/
+Testing/
+tests/CMakeFiles/
+tests/Makefile
+
+# Generated build files
+CMakeCache.txt
+Makefile
+cmake_install.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+CTestTestfile.cmake
+*.txt
+
+# Generated binaries and libraries
+SpherePartition
+*.exe
+*.a
+*.so
+*.dll
+*.dylib
+
+# Generated output files
+*.obj
+*.ply
+*.csv
+sphere_cells.*
+test_output.*
+
+# IDE and editor files
+.vscode/
+.vs/
+*.swp
+*.swo
+*~
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Tool-specific directories
+.claude/
