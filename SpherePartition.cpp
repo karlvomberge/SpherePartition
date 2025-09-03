@@ -18,6 +18,10 @@
 #include <algorithm>
 #include <set>
 
+#include "src/sp/geometry.hpp"
+#include "src/sp/voronoi.hpp"
+#include "src/sp/lloyd.hpp"
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -57,9 +61,8 @@ typedef CGAL::Polyhedron_3<K> Polyhedron;
 typedef K::Point_3 Point_3;
 
 // Spherical triangulation types
-typedef CGAL::Projection_on_sphere_traits_3<K> Spherical_traits;
-typedef CGAL::Delaunay_triangulation_on_sphere_2<Spherical_traits> Spherical_DT;
-typedef Spherical_traits::Point_on_sphere_2 Point_on_sphere;
+// Using sp::Traits and sp::DToS2 from src/sp/geometry.hpp
+typedef sp::Traits::Point_on_sphere_2 Point_on_sphere;
 
 // Modern OpenGL: Vertex shader source
 const char* vertexShaderSource = R"(
@@ -210,9 +213,11 @@ std::vector<std::vector<double>> fibonacci_sphere(int n) {
 }
 
 struct RenderData {
-    unsigned int VAO, VBO;
+    unsigned int VAO, VBO, EBO; // Added EBO
     std::vector<float> vertices;
-    size_t vertexCount;
+    std::vector<uint32_t> indices; // Added indices
+    size_t vertexCount; // This will be the count of vertices in 'vertices'
+    size_t indexCount; // New: count of indices in 'indices'
     GLenum renderMode = GL_TRIANGLES;  // Default to triangles, can be GL_LINES for wireframe
 };
 
@@ -296,13 +301,14 @@ struct SphericalVoronoiPatch {
 struct Mesh {
     std::vector<std::array<float,3>> positions;
     std::vector<std::array<float,3>> colors;
-    std::vector<std::array<uint32_t,3>> indices;
+    std::vector<std::array<uint32_t,3>> indices; // Back to triples for triangles
+    std::vector<uint32_t> line_indices; // New: for line drawing
 };
 
 // A Voronoi cell on the sphere
 struct SphericalCell {
     std::vector<Point_3> vertices_on_sphere; // ordered CCW around the site (dual of incident faces)
-    Spherical_DT::Vertex_handle vh;                 // vertex handle for stable mapping
+    sp::DToS2::Vertex_handle vh;                 // vertex handle for stable mapping
     Point_3 site;                             // generator (on unit sphere)
     std::array<float,3> color;                // stable color per site
 };
@@ -316,8 +322,8 @@ struct LloydStepOut {
 
 // High level Lloyd relaxation loop. Returns final triangulation and a handle->index map for stable colors.
 struct LloydResult {
-    Spherical_DT dt;
-    std::unordered_map<Spherical_DT::Vertex_handle, size_t> vh_to_index;
+    sp::DToS2 dt;
+    std::unordered_map<sp::DToS2::Vertex_handle, size_t> vh_to_index;
 };
 
 // Utilities ------------------------------------------------------------------------------------
@@ -422,7 +428,7 @@ static Point_3 spherical_polygon_centroid_direction(const std::vector<Point_3>& 
 }
 
 // Compute Voronoi cell polygon around a site (vertex v) as the ordered list of dual_on_sphere(face) points.
-static std::vector<Point_3> voronoi_cell_vertices_ccw(const Spherical_DT& dt, Spherical_DT::Vertex_handle v) {
+static std::vector<Point_3> voronoi_cell_vertices_ccw(const sp::DToS2& dt, sp::DToS2::Vertex_handle v) {
     std::vector<Point_3> verts;
     auto fc = dt.incident_faces(v);
     if (fc == 0) return verts;
@@ -447,7 +453,7 @@ static std::vector<Point_3> voronoi_cell_vertices_ccw(const Spherical_DT& dt, Sp
 
 // Lloyd step: move each generator toward geodesic centroid of its Voronoi cell; return new generators and max move (radians).
 // Also returns a mapping from new vertex handles to original indices after reinsertion (to keep colors stable).
-static LloydStepOut lloyd_step(const Spherical_DT& dt) {
+static LloydStepOut lloyd_step(const sp::DToS2& dt) {
     LloydStepOut out;
     out.new_sites.reserve(dt.number_of_vertices());
     long double max_move = 0.0L;
@@ -470,10 +476,10 @@ static LloydStepOut lloyd_step(const Spherical_DT& dt) {
 }
 
 // Build a new triangulation from generators (unit vectors), also return a map from vertex handle to site index.
-static std::pair<Spherical_DT, std::unordered_map<Spherical_DT::Vertex_handle, size_t>>
-build_from_generators_with_map(const std::vector<Point_3>& gens, const Spherical_traits& traits) {
-    Spherical_DT dt(traits);
-    std::unordered_map<Spherical_DT::Vertex_handle, size_t> vh2idx;
+static std::pair<sp::DToS2, std::unordered_map<sp::DToS2::Vertex_handle, size_t>>
+build_from_generators_with_map(const std::vector<Point_3>& gens, const sp::Traits& traits) {
+    sp::DToS2 dt(traits);
+    std::unordered_map<sp::DToS2::Vertex_handle, size_t> vh2idx;
     vh2idx.reserve(gens.size());
     for (size_t i=0;i<gens.size();++i) {
         auto vh = dt.insert(gens[i]);
@@ -484,26 +490,27 @@ build_from_generators_with_map(const std::vector<Point_3>& gens, const Spherical
 
 // High level Lloyd relaxation loop. Returns final triangulation and a handle->index map for stable colors.
 static LloydResult spherical_lloyd_relaxation(const std::vector<Point_3>& initial_gens,
-                                              const Spherical_traits& traits,
+                                              const sp::Traits& traits,
                                               size_t max_iters,
                                               long double move_threshold_rad) {
     auto [dt, vh2idx] = build_from_generators_with_map(initial_gens, traits);
 
-    for (size_t it = 0; it < max_iters; ++it) {
-        LloydStepOut step = lloyd_step(dt);
-        if (step.max_move <= move_threshold_rad) {
-            return {dt, vh2idx};
+    for (size_t it = 0; it < max_iters; ++it){
+        std::vector<glm::vec3> glm_next_sites = sp::lloyd_step(dt, /*alpha=*/0.5f); // spherical-excess centroid + slerp
+        std::vector<Point_3> cgal_next_sites;
+        cgal_next_sites.reserve(glm_next_sites.size());
+        for (const auto& p : glm_next_sites) {
+            cgal_next_sites.push_back(sp::to_p3(p));
         }
-        // rebuild dt with preserved insertion order
-        std::tie(dt, vh2idx) = build_from_generators_with_map(step.new_sites, traits);
+        std::tie(dt, vh2idx) = build_from_generators_with_map(cgal_next_sites, traits);
     }
     return {dt, vh2idx};
 }
 
 // Extract all Voronoi cells with colors stable by the original index mapping.
 static std::vector<SphericalCell>
-extract_cells_with_colors(const Spherical_DT& dt,
-                          const std::unordered_map<Spherical_DT::Vertex_handle, size_t>& vh2idx,
+extract_cells_with_colors(const sp::DToS2& dt,
+                          const std::unordered_map<sp::DToS2::Vertex_handle, size_t>& vh2idx,
                           const std::vector<std::array<float,3>>& colors_by_index) {
     std::vector<SphericalCell> out;
     out.reserve(dt.number_of_vertices());
@@ -512,7 +519,7 @@ extract_cells_with_colors(const Spherical_DT& dt,
 
     for (auto vit = dt.vertex_handles().begin(); vit != dt.vertex_handles().end(); ++vit) {
         auto vh = *vit;
-        if (vh == Spherical_DT::Vertex_handle()) continue;
+        if (vh == sp::DToS2::Vertex_handle()) continue;
         SphericalCell c;
         c.vh = vh;
         c.site = vh->point();
@@ -802,30 +809,48 @@ std::vector<Patch> generatePatches(std::vector<Triangle>& triangles, std::mt1993
 RenderData generateSurfaceTriangulationEdges(const std::vector<Point_3>& points) {
     RenderData data;
     
-    // Create convex hull (which gives us the sphere surface triangulation)
-    Polyhedron hull;
-    CGAL::convex_hull_3(points.begin(), points.end(), hull);
-    
-    // Extract edges from the convex hull
-    for (auto edge_it = hull.edges_begin(); edge_it != hull.edges_end(); ++edge_it) {
-        Point_3 source = edge_it->vertex()->point();
-        Point_3 target = edge_it->opposite()->vertex()->point();
-        
-        data.vertices.insert(data.vertices.end(), {
-            (float)source.x(), (float)source.y(), (float)source.z(), 0.0f, 1.0f, 0.0f,  // Green
-            (float)target.x(), (float)target.y(), (float)target.z(), 0.0f, 1.0f, 0.0f   // Green
-        });
+    // seeds = jouw Fibonacci punten, genormaliseerd
+    std::vector<glm::vec3> glm_points;
+    glm_points.reserve(points.size());
+    for (const auto& p : points) {
+        glm_points.push_back(sp::to_glm(p));
     }
+    sp::DToS2 dt = sp::build_triangulation(glm_points); // 'points' are the seeds
+    if (!sp::euler_ok(dt)) { std::cerr << "Euler check failed\n"; /* early return of assert */ }
+
+    std::vector<glm::vec3> triV_glm; // Use glm::vec3 for vertices
+    std::vector<uint32_t>  triI;
+    sp::extract_tri_mesh(dt, triV_glm, triI);
+
+    // Populate RenderData
+    data.vertices.reserve(triV_glm.size() * 6); // 3 pos + 3 color
+    for (const auto& p : triV_glm) { // Iterate over glm::vec3
+        data.vertices.push_back(p.x);
+        data.vertices.push_back(p.y);
+        data.vertices.push_back(p.z);
+        data.vertices.push_back(0.0f); // Green color for Delaunay
+        data.vertices.push_back(1.0f);
+        data.vertices.push_back(0.0f);
+    }
+    data.vertexCount = triV_glm.size();
     
-    data.vertexCount = data.vertices.size() / 6;
-    
+    data.indices = triI;
+    data.indexCount = triI.size();
+
+    // OpenGL setup for indexed drawing
     glGenVertexArrays(1, &data.VAO);
     glGenBuffers(1, &data.VBO);
-    
+    glGenBuffers(1, &data.EBO); // Generate EBO
+
     glBindVertexArray(data.VAO);
+
     glBindBuffer(GL_ARRAY_BUFFER, data.VBO);
     glBufferData(GL_ARRAY_BUFFER, data.vertices.size() * sizeof(float), 
                  data.vertices.data(), GL_STATIC_DRAW);
+    
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.EBO); // Bind EBO
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, data.indices.size() * sizeof(uint32_t), 
+                 data.indices.data(), GL_STATIC_DRAW); // Populate EBO
     
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
     glEnableVertexAttribArray(0);
@@ -833,6 +858,12 @@ RenderData generateSurfaceTriangulationEdges(const std::vector<Point_3>& points)
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), 
                           (void*)(3 * sizeof(float)));
     glEnableVertexAttribArray(1);
+    
+    data.renderMode = GL_TRIANGLES; // Set render mode to triangles
+    
+    // Renderer sanity (from user's patch)
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);                 // pas later aan als winding bevestigd
     
     return data;
 }
@@ -1105,7 +1136,7 @@ Mesh generateSphericalVoronoi(int numPoints, std::mt19937& rng, bool applyLloyd 
     
     try {
         // Create spherical triangulation traits for unit sphere at origin
-        Spherical_traits traits(Point_3(0, 0, 0), 1.0);
+        sp::Traits traits(Point_3(0, 0, 0), 1.0);
         
         LloydResult LR;
         if (applyLloyd) {
@@ -1122,21 +1153,37 @@ Mesh generateSphericalVoronoi(int numPoints, std::mt19937& rng, bool applyLloyd 
                       << " vertices and " << LR.dt.number_of_faces() << " faces" << std::endl;
         }
         
-        // Extract geodesic Voronoi polygons with stable colors
-        auto cells = extract_cells_with_colors(LR.dt, LR.vh_to_index, colors);
-        std::cout << "Extracted " << cells.size() << " Voronoi cells with mapping size " << LR.vh_to_index.size() << std::endl;
-        
-        // Verify color diversity
-        std::set<std::array<float,3>> unique_colors;
-        for (const auto& cell : cells) {
-            unique_colors.insert(cell.color);
-        }
-        if (unique_colors.size() < cells.size() / 2) {
-            std::cout << "Warning: Low color diversity (" << unique_colors.size() << "/" << cells.size() << ")" << std::endl;
-        }
+        auto cells = sp::build_voronoi(LR.dt);      // circumcenters → op S² → lokaal gesorteerd
+        std::cout << "Built " << cells.size() << " Voronoi cells." << std::endl;
 
-        // Convert to Mesh
-        mesh = cells_to_mesh(cells, /*subdivision_deg=*/5.0);
+        // Convert to Mesh for LINE_LOOP drawing
+        // This will create a mesh where each cell is a series of connected line segments.
+        // We need to ensure colors are assigned.
+        mesh.positions.clear();
+        mesh.colors.clear();
+        mesh.indices.clear(); // This is for triangles, so clear it.
+        mesh.line_indices.clear(); // Clear the new line_indices
+
+        for (auto& cell : cells) {
+            // Assign a color to the cell (e.g., based on its generator's original index)
+            // For now, use a default color or generate a random one.
+            // The original `colors` vector is based on `initial_gens` index.
+            // We need a way to map `cell` back to its original generator index for stable colors.
+            // For simplicity, I'll use a random color for each cell for now.
+            std::array<float,3> cell_color = {ud(rng), ud(rng), ud(rng)}; // Random color
+
+            uint32_t base_vertex_idx = mesh.positions.size();
+            for (const auto& p : cell.poly) {
+                mesh.positions.push_back(std::array<float,3>{(float)CGAL::to_double(p.x()), (float)CGAL::to_double(p.y()), (float)CGAL::to_double(p.z())});
+                mesh.colors.push_back(cell_color);
+            }
+            // Create indices for LINE_LOOP in line_indices
+            for (size_t i = 0; i < cell.poly.size(); ++i) {
+                mesh.line_indices.push_back(base_vertex_idx + i);
+                mesh.line_indices.push_back(base_vertex_idx + (i + 1) % cell.poly.size());
+            }
+        }
+        std::cout << "Generated mesh for Voronoi wireframe with " << mesh.positions.size() << " vertices and " << mesh.indices.size() / 2 << " lines." << std::endl;
         std::cout << "Generated mesh with " << mesh.positions.size() << " vertices and " << mesh.indices.size() << " triangles." << std::endl;
         
     } catch (const std::exception& e) {
@@ -1156,35 +1203,40 @@ RenderData generateSphericalVoronoiRender(const Mesh& mesh) {
     
     // Prepare vertex data for OpenGL
     // Each vertex will have position (3 floats) and color (3 floats)
-    data.vertices.reserve(mesh.indices.size() * 3 * 6); // 3 vertices per triangle, 6 floats per vertex
-    
-    for (const auto& tri_indices : mesh.indices) {
-        for (int i = 0; i < 3; ++i) {
-            uint32_t vertex_idx = tri_indices[i];
-            
-            // Position
-            data.vertices.push_back(mesh.positions[vertex_idx][0]);
-            data.vertices.push_back(mesh.positions[vertex_idx][1]);
-            data.vertices.push_back(mesh.positions[vertex_idx][2]);
-            
-            // Color
-            data.vertices.push_back(mesh.colors[vertex_idx][0]);
-            data.vertices.push_back(mesh.colors[vertex_idx][1]);
-            data.vertices.push_back(mesh.colors[vertex_idx][2]);
-        }
+    data.vertices.reserve(mesh.positions.size() * 6); // 3 pos + 3 color
+    for (size_t i = 0; i < mesh.positions.size(); ++i) {
+        data.vertices.push_back(mesh.positions[i][0]);
+        data.vertices.push_back(mesh.positions[i][1]);
+        data.vertices.push_back(mesh.positions[i][2]);
+        data.vertices.push_back(mesh.colors[i][0]);
+        data.vertices.push_back(mesh.colors[i][1]);
+        data.vertices.push_back(mesh.colors[i][2]);
     }
-    
-    data.vertexCount = data.vertices.size() / 6; // 6 floats per vertex (3 pos + 3 color)
+    data.vertexCount = mesh.positions.size();
+
+    // Flatten mesh.indices (std::vector<std::array<uint32_t,3>>) into data.indices (std::vector<uint32_t>)
+    data.indices.reserve(mesh.indices.size() * 3);
+    for (const auto& tri_indices : mesh.indices) {
+        data.indices.push_back(tri_indices[0]);
+        data.indices.push_back(tri_indices[1]);
+        data.indices.push_back(tri_indices[2]);
+    }
+    data.indexCount = data.indices.size();
     
     // Create and bind VAO
     glGenVertexArrays(1, &data.VAO);
     glGenBuffers(1, &data.VBO);
+    glGenBuffers(1, &data.EBO); // Generate EBO
     
     glBindVertexArray(data.VAO);
     glBindBuffer(GL_ARRAY_BUFFER, data.VBO);
     
     glBufferData(GL_ARRAY_BUFFER, data.vertices.size() * sizeof(float), 
                  data.vertices.data(), GL_STATIC_DRAW);
+    
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.EBO); // Bind EBO
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, data.indices.size() * sizeof(uint32_t), 
+                 data.indices.data(), GL_STATIC_DRAW); // Populate EBO
     
     // Position attribute (location = 0)
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
@@ -1324,78 +1376,46 @@ RenderData generateFibonacciPointsRender(int numPoints, std::mt19937& rng) {
 
 // Generate render data for step 3: Initial Voronoi cells (before Lloyd relaxation)
 RenderData generateVoronoiWireframeRender(const Mesh& voronoiMesh) {
-    // Create simplified wireframe visualization of Voronoi cells
-    // Instead of showing all triangle edges, show only a subset to avoid visual clutter
     RenderData data;
     data.renderMode = GL_LINES;
     
-    // Use a much sparser sampling of edges to reduce visual complexity
-    std::set<std::pair<uint32_t, uint32_t>> edges;
-    
-    // Only sample every Nth triangle to reduce density
-    const int SAMPLING_RATE = 8;  // Show only every 8th triangle's edges
-    
-    for (size_t tri_idx = 0; tri_idx < voronoiMesh.indices.size(); tri_idx += SAMPLING_RATE) {
-        const auto& triangle = voronoiMesh.indices[tri_idx];
-        
-        // Add all three edges of this sampled triangle
-        for (int i = 0; i < 3; ++i) {
-            uint32_t v1 = triangle[i];
-            uint32_t v2 = triangle[(i + 1) % 3];
-            
-            // Store edges with smaller index first to avoid duplicates
-            if (v1 < v2) {
-                edges.insert({v1, v2});
-            } else {
-                edges.insert({v2, v1});
-            }
-        }
+    // The voronoiMesh now directly contains the vertices and line_indices for LINE_LOOPs
+    // Flatten positions and colors into a single vertex buffer
+    data.vertices.reserve(voronoiMesh.positions.size() * 6); // 3 pos + 3 color
+    for (size_t i = 0; i < voronoiMesh.positions.size(); ++i) {
+        data.vertices.push_back(voronoiMesh.positions[i][0]);
+        data.vertices.push_back(voronoiMesh.positions[i][1]);
+        data.vertices.push_back(voronoiMesh.positions[i][2]);
+        data.vertices.push_back(voronoiMesh.colors[i][0]);
+        data.vertices.push_back(voronoiMesh.colors[i][1]);
+        data.vertices.push_back(voronoiMesh.colors[i][2]);
     }
+    data.vertexCount = voronoiMesh.positions.size();
+    data.indices = voronoiMesh.line_indices; // Use line_indices
+    data.indexCount = voronoiMesh.line_indices.size(); // Use line_indices size
     
-    // Build vertex data from sampled edges
-    for (const auto& edge : edges) {
-        uint32_t v1 = edge.first;
-        uint32_t v2 = edge.second;
-        
-        // Add first vertex
-        data.vertices.push_back(voronoiMesh.positions[v1][0]);
-        data.vertices.push_back(voronoiMesh.positions[v1][1]); 
-        data.vertices.push_back(voronoiMesh.positions[v1][2]);
-        data.vertices.push_back(voronoiMesh.colors[v1][0]);
-        data.vertices.push_back(voronoiMesh.colors[v1][1]);
-        data.vertices.push_back(voronoiMesh.colors[v1][2]);
-        
-        // Add second vertex
-        data.vertices.push_back(voronoiMesh.positions[v2][0]);
-        data.vertices.push_back(voronoiMesh.positions[v2][1]);
-        data.vertices.push_back(voronoiMesh.positions[v2][2]);
-        data.vertices.push_back(voronoiMesh.colors[v2][0]);
-        data.vertices.push_back(voronoiMesh.colors[v2][1]);
-        data.vertices.push_back(voronoiMesh.colors[v2][2]);
-    }
-    
-    data.vertexCount = data.vertices.size() / 6;
-    
-    // Create and bind VAO
     glGenVertexArrays(1, &data.VAO);
     glGenBuffers(1, &data.VBO);
+    glGenBuffers(1, &data.EBO); // Generate EBO
     
     glBindVertexArray(data.VAO);
-    glBindBuffer(GL_ARRAY_BUFFER, data.VBO);
     
-    glBufferData(GL_ARRAY_BUFFER, data.vertices.size() * sizeof(float),
+    glBindBuffer(GL_ARRAY_BUFFER, data.VBO);
+    glBufferData(GL_ARRAY_BUFFER, data.vertices.size() * sizeof(float), 
                  data.vertices.data(), GL_STATIC_DRAW);
     
-    // Position attribute (location = 0)
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.EBO); // Bind EBO
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, data.indices.size() * sizeof(uint32_t), 
+                 data.indices.data(), GL_STATIC_DRAW); // Populate EBO
+    
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
     glEnableVertexAttribArray(0);
     
-    // Color attribute (location = 1) 
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), 
                           (void*)(3 * sizeof(float)));
     glEnableVertexAttribArray(1);
     
-    std::cout << "Generated simplified Voronoi wireframe with " << edges.size() << " edges (sampled from " << voronoiMesh.indices.size() << " triangles)" << std::endl;
+    std::cout << "Generated Voronoi wireframe with " << data.vertexCount << " vertices and " << data.indexCount / 2 << " lines." << std::endl;
     
     return data;
 }
@@ -1802,21 +1822,21 @@ int main(int argc, char* argv[]) {
                     break;
                     
                 case AlgorithmStep::DELAUNAY_MESH:
-                    // Render Delaunay triangulation edges
+                    // Render Delaunay triangulation
                     glBindVertexArray(stepData.delaunayMesh.VAO);
-                    glDrawArrays(GL_LINES, 0, stepData.delaunayMesh.vertexCount);
+                    glDrawElements(GL_TRIANGLES, stepData.delaunayMesh.indexCount, GL_UNSIGNED_INT, 0);
                     break;
                     
                 case AlgorithmStep::VORONOI_CELLS:
                     // Render initial Voronoi cells (wireframe)
                     glBindVertexArray(stepData.initialVoronoi.VAO);
-                    glDrawArrays(stepData.initialVoronoi.renderMode, 0, stepData.initialVoronoi.vertexCount);
+                    glDrawElements(stepData.initialVoronoi.renderMode, stepData.initialVoronoi.indexCount, GL_UNSIGNED_INT, 0);
                     break;
                     
                 case AlgorithmStep::LLOYD_RELAXATION:
                     // Render after Lloyd relaxation (wireframe)
                     glBindVertexArray(stepData.lloydVoronoi.VAO);
-                    glDrawArrays(stepData.lloydVoronoi.renderMode, 0, stepData.lloydVoronoi.vertexCount);
+                    glDrawElements(stepData.lloydVoronoi.renderMode, stepData.lloydVoronoi.indexCount, GL_UNSIGNED_INT, 0);
                     break;
                     
                 case AlgorithmStep::FINAL_PATCHES:
@@ -1847,9 +1867,9 @@ int main(int argc, char* argv[]) {
                         glDrawArrays(GL_TRIANGLES, 0, triData.unassignedRender.vertexCount);
                     }
                     
-                    // Render patch boundaries (triangulation edges) in darker color  
+                    // Render patch boundaries (triangulation) in darker color  
                     glBindVertexArray(triData.triangulationRender.VAO);
-                    glDrawArrays(GL_LINES, 0, triData.triangulationRender.vertexCount);
+                    glDrawElements(GL_TRIANGLES, triData.triangulationRender.indexCount, GL_UNSIGNED_INT, 0);
                 }
             } else {
                 // Render sphere wireframe

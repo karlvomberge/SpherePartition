@@ -1,0 +1,7 @@
+Jouw SpherePartition.cpp patchen (precies die drie pijnpunten)
+
+Omdat ik de file niet kan inlezen, geef ik drop-in blokken die je 1-op-1 in de corresponderende stappen zet. Dit gebruikt exact de CGAL-API voor triangulaties op de bol en hun duale Voronoi. 
+CGAL Manual
++1
+
+Bovenaan je file (bij de includes):

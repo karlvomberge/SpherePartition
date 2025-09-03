@@ -39,7 +39,7 @@ inline glm::vec3 slerp(const glm::vec3& a, const glm::vec3& b, float t){
 
 // Build spherical Delaunay (projects inputs to S²)
 inline DToS2 build_triangulation(const std::vector<glm::vec3>& pts_unit){
-  Traits traits(1.0); // radius = 1
+  Traits traits(CGAL::ORIGIN, 1.0); // radius = 1
   DToS2 dt(traits);
   dt.clear();
   for (auto& g : pts_unit) dt.insert(to_p3(g));
